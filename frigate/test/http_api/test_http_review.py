@@ -1,4 +1,5 @@
-from datetime import datetime, timedelta
+import calendar
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Request
 from peewee import DoesNotExist
@@ -40,6 +41,34 @@ class TestHttpReview(BaseTestHttp):
     def tearDown(self):
         self.app.dependency_overrides.clear()
         super().tearDown()
+
+    def _create_two_camera_app(self):
+        """Build an app whose config has a second camera (side_yard).
+
+        The admin distribution endpoint spans every configured camera, so the
+        cross-camera tests need more than the single default camera.
+        """
+        self.minimal_config["cameras"]["side_yard"] = {
+            "ffmpeg": {
+                "inputs": [{"path": "rtsp://10.0.0.2:554/video", "roles": ["detect"]}]
+            },
+            "detect": {"height": 1080, "width": 1920, "fps": 5},
+        }
+        app = super().create_app()
+
+        async def mock_get_current_user(request: Request):
+            username = request.headers.get("remote-user")
+            role = request.headers.get("remote-role")
+            if not username or not role:
+                from fastapi.responses import JSONResponse
+
+                return JSONResponse(
+                    content={"message": "No authorization headers."}, status_code=401
+                )
+            return {"username": username, "role": role}
+
+        app.dependency_overrides[get_current_user] = mock_get_current_user
+        return app
 
     def _get_reviews(self, ids: list[str]):
         return list(
@@ -443,6 +472,270 @@ class TestHttpReview(BaseTestHttp):
                 },
             }
             self.assertEqual(response_json, expected_response)
+
+    ####################################################################################################################
+    ###################################  GET /review/distribution Endpoint   ###########################################
+    ####################################################################################################################
+
+    @staticmethod
+    def _utc_ts(year, month, day, hour, minute=0) -> float:
+        """Return the unix timestamp for a wall-clock UTC time."""
+        return float(
+            calendar.timegm(
+                datetime(
+                    year, month, day, hour, minute, tzinfo=timezone.utc
+                ).timetuple()
+            )
+        )
+
+    @staticmethod
+    def _empty_distribution() -> dict[str, dict[str, int]]:
+        return {f"{hour:02d}": {"alert": 0, "detection": 0} for hour in range(24)}
+
+    def test_get_review_distribution_all_hours_present(self):
+        """Every hour key 00..23 is present even with no data, each zeroed."""
+        with AuthTestClient(self.app) as client:
+            response = client.get("/review/distribution")
+            assert response.status_code == 200
+            response_json = response.json()
+            assert len(response_json) == 24
+            assert response_json == self._empty_distribution()
+            # spot check a couple of keys are zero buckets, not missing
+            assert response_json["00"] == {"alert": 0, "detection": 0}
+            assert response_json["23"] == {"alert": 0, "detection": 0}
+
+    def test_get_review_distribution_happy_path(self):
+        """Segments land in their hour bucket split by severity."""
+        ts = self._utc_ts(2024, 1, 15, 13, 30)
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "alert1", ts, ts + 10, SeverityEnum.alert
+            )
+            super().insert_mock_review_segment(
+                "alert2", ts + 20, ts + 30, SeverityEnum.alert
+            )
+            super().insert_mock_review_segment(
+                "det1", ts + 40, ts + 50, SeverityEnum.detection
+            )
+            params = {
+                "after": ts - 3600,
+                "before": ts + 3600,
+                "timezone": "utc",
+            }
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            response_json = response.json()
+            expected = self._empty_distribution()
+            expected["13"] = {"alert": 2, "detection": 1}
+            self.assertEqual(response_json, expected)
+
+    def test_get_review_distribution_no_data_returns_zeros(self):
+        """A window with no matching data is an all-zero 200, not 404/empty."""
+        ts = self._utc_ts(2024, 1, 15, 13, 0)
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment("alert1", ts, ts + 10)
+            params = {
+                "after": ts + 7200,
+                "before": ts + 10800,
+            }
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            self.assertEqual(response.json(), self._empty_distribution())
+
+    def test_get_review_distribution_timezone_shifts_bucket(self):
+        """The hour bucket follows the requested timezone, not raw UTC.
+
+        02:30 UTC on a January day is 20:30 the previous day in
+        America/Chicago (UTC-6, no DST in winter), so the segment moves from
+        the "02" bucket to the "20" bucket.
+        """
+        ts = self._utc_ts(2024, 1, 15, 2, 30)
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "alert1", ts, ts + 10, SeverityEnum.alert
+            )
+            window = {"after": ts - 86400, "before": ts + 86400}
+
+            utc_resp = client.get(
+                "/review/distribution", params={**window, "timezone": "utc"}
+            )
+            assert utc_resp.status_code == 200
+            assert utc_resp.json()["02"] == {"alert": 1, "detection": 0}
+            assert utc_resp.json()["20"] == {"alert": 0, "detection": 0}
+
+            chi_resp = client.get(
+                "/review/distribution",
+                params={**window, "timezone": "America/Chicago"},
+            )
+            assert chi_resp.status_code == 200
+            assert chi_resp.json()["20"] == {"alert": 1, "detection": 0}
+            assert chi_resp.json()["02"] == {"alert": 0, "detection": 0}
+
+    def test_get_review_distribution_severity_filter(self):
+        """severity restricts counts but both keys still appear per bucket."""
+        ts = self._utc_ts(2024, 1, 15, 9, 0)
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "alert1", ts, ts + 10, SeverityEnum.alert
+            )
+            super().insert_mock_review_segment(
+                "det1", ts + 20, ts + 30, SeverityEnum.detection
+            )
+            params = {
+                "after": ts - 3600,
+                "before": ts + 3600,
+                "severity": "alert",
+            }
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            bucket = response.json()["09"]
+            # the other severity stays zero, both keys present
+            assert bucket == {"alert": 1, "detection": 0}
+
+    def test_get_review_distribution_label_filter(self):
+        """Label any-match against the serialized objects/audio data."""
+        ts = self._utc_ts(2024, 1, 15, 8, 0)
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "person1",
+                ts,
+                ts + 10,
+                SeverityEnum.alert,
+                data={"objects": ["person"]},
+            )
+            super().insert_mock_review_segment(
+                "car1",
+                ts + 20,
+                ts + 30,
+                SeverityEnum.alert,
+                data={"objects": ["car"]},
+            )
+            params = {
+                "after": ts - 3600,
+                "before": ts + 3600,
+                "labels": "person",
+            }
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            expected = self._empty_distribution()
+            expected["08"] = {"alert": 1, "detection": 0}
+            self.assertEqual(response.json(), expected)
+
+    def test_get_review_distribution_zone_filter(self):
+        """Zone any-match against the serialized zones data."""
+        ts = self._utc_ts(2024, 1, 15, 7, 0)
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "front",
+                ts,
+                ts + 10,
+                SeverityEnum.alert,
+                data={"zones": ["front_yard"]},
+            )
+            super().insert_mock_review_segment(
+                "back",
+                ts + 20,
+                ts + 30,
+                SeverityEnum.alert,
+                data={"zones": ["back_yard"]},
+            )
+            params = {
+                "after": ts - 3600,
+                "before": ts + 3600,
+                "zones": "front_yard",
+            }
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            expected = self._empty_distribution()
+            expected["07"] = {"alert": 1, "detection": 0}
+            self.assertEqual(response.json(), expected)
+
+    def test_get_review_distribution_camera_scoping(self):
+        """Endpoint 1 is scoped to the caller's allowed cameras."""
+        ts = self._utc_ts(2024, 1, 15, 10, 0)
+
+        async def only_front(request: Request):
+            return ["front_door"]
+
+        self.app.dependency_overrides[get_allowed_cameras_for_filter] = only_front
+
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "front", ts, ts + 10, SeverityEnum.alert, camera="front_door"
+            )
+            super().insert_mock_review_segment(
+                "side", ts + 20, ts + 30, SeverityEnum.alert, camera="side_yard"
+            )
+            params = {"after": ts - 3600, "before": ts + 3600}
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            # only the allowed camera's segment is counted
+            assert response.json()["10"] == {"alert": 1, "detection": 0}
+
+    def test_get_review_distribution_empty_intersection_is_zeroed(self):
+        """Requesting a camera the caller cannot see yields all zeros."""
+        ts = self._utc_ts(2024, 1, 15, 10, 0)
+
+        async def only_front(request: Request):
+            return ["front_door"]
+
+        self.app.dependency_overrides[get_allowed_cameras_for_filter] = only_front
+
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "front", ts, ts + 10, SeverityEnum.alert, camera="front_door"
+            )
+            params = {
+                "after": ts - 3600,
+                "before": ts + 3600,
+                "cameras": "side_yard",
+            }
+            response = client.get("/review/distribution", params=params)
+            assert response.status_code == 200
+            # empty intersection must not silently fall back to all cameras
+            self.assertEqual(response.json(), self._empty_distribution())
+
+    ####################################################################################################################
+    ###################################  GET /review/distribution/all Endpoint   #######################################
+    ####################################################################################################################
+
+    def test_get_review_distribution_all_spans_all_cameras(self):
+        """Admin endpoint counts every camera, not just the allowed set."""
+        ts = self._utc_ts(2024, 1, 15, 11, 0)
+
+        # second configured camera so "all cameras" has something to span
+        self.app = self._create_two_camera_app()
+
+        async def only_front(request: Request):
+            return ["front_door"]
+
+        self.app.dependency_overrides[get_allowed_cameras_for_filter] = only_front
+
+        with AuthTestClient(self.app) as client:
+            super().insert_mock_review_segment(
+                "front", ts, ts + 10, SeverityEnum.alert, camera="front_door"
+            )
+            super().insert_mock_review_segment(
+                "side", ts + 20, ts + 30, SeverityEnum.detection, camera="side_yard"
+            )
+            params = {"after": ts - 3600, "before": ts + 3600}
+            response = client.get(
+                "/review/distribution/all",
+                params=params,
+                headers={"remote-role": "admin"},
+            )
+            assert response.status_code == 200
+            # both cameras are spanned despite the per-user scope being front only
+            assert response.json()["11"] == {"alert": 1, "detection": 1}
+
+    def test_get_review_distribution_all_rejects_non_admin(self):
+        """A viewer calling the admin endpoint gets the standard forbidden."""
+        with AuthTestClient(self.app) as client:
+            response = client.get(
+                "/review/distribution/all",
+                headers={"remote-role": "viewer"},
+            )
+            assert response.status_code == 403
 
     ####################################################################################################################
     ###################################  POST reviews/viewed Endpoint   ################################################
