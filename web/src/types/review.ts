@@ -11,6 +11,17 @@ export interface ReviewSegment {
 
 export type ReviewSeverity = "alert" | "detection" | "significant_motion";
 
+export type HourDistribution = {
+  alert: number;
+  detection: number;
+};
+
+// flat object keyed by the two-digit hour of day ("00".."23"), every hour
+// present even when its counts are zero
+export type ReviewDistribution = {
+  [hour: string]: HourDistribution;
+};
+
 export type ReviewData = {
   audio: string[];
   detections: string[];

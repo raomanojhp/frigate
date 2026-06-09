@@ -1,0 +1,26 @@
+{
+  "documentTitle": "Activity - Frigate",
+  "title": "Activity",
+  "scope": {
+    "mine": "My Cameras",
+    "all": "All Cameras"
+  },
+  "filters": {
+    "camera": "Camera",
+    "allCameras": "All Cameras",
+    "window": "Time Window",
+    "timezone": "Times shown in {{timezone}}"
+  },
+  "window": {
+    "last24Hours": "Last 24 Hours",
+    "last7Days": "Last 7 Days",
+    "last30Days": "Last 30 Days"
+  },
+  "severity": {
+    "alert": "Alert",
+    "detection": "Detection"
+  },
+  "chart": {
+    "hourOfDay": "Hour of Day"
+  }
+}

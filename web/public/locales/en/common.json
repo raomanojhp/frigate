@@ -263,6 +263,7 @@
     "faceLibrary": "Face Library",
     "classification": "Classification",
     "chat": "Chat",
+    "activity": "Activity",
     "user": {
       "title": "User",
       "account": "Account",
