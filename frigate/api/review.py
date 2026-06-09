@@ -1,10 +1,11 @@
 """Review apis."""
 
+import asyncio
 import datetime
 import logging
 from functools import reduce
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import pandas as pd
 from fastapi import APIRouter, Request
@@ -22,6 +23,7 @@ from frigate.api.auth import (
 )
 from frigate.api.defs.query.review_query_parameters import (
     ReviewActivityMotionQueryParams,
+    ReviewDistributionQueryParams,
     ReviewQueryParams,
     ReviewSummaryQueryParams,
 )
@@ -29,6 +31,7 @@ from frigate.api.defs.request.review_body import ReviewModifyMultipleBody
 from frigate.api.defs.response.generic_response import GenericResponse
 from frigate.api.defs.response.review_response import (
     ReviewActivityMotionResponse,
+    ReviewDistributionResponse,
     ReviewSegmentResponse,
     ReviewSummaryResponse,
 )
@@ -473,6 +476,155 @@ async def review_summary(
                 data[day_key] = e
 
     return JSONResponse(content=data)
+
+
+def get_hourly_distribution(
+    params: ReviewDistributionQueryParams,
+    camera_list: Optional[list[str]],
+) -> dict[str, dict[str, int]]:
+    """Count review segments per hour of day, split by severity.
+
+    Buckets are computed in the requested timezone with DST-aware offsets,
+    and every hour 00-23 is present even when its count is zero. A
+    camera_list of None spans every camera; an empty camera_list yields the
+    all-zero histogram without querying.
+    """
+    distribution: dict[str, dict[str, int]] = {
+        f"{hour:02d}": {SeverityEnum.alert.value: 0, SeverityEnum.detection.value: 0}
+        for hour in range(24)
+    }
+
+    if camera_list is not None and not camera_list:
+        return distribution
+
+    before = params.before or datetime.datetime.now().timestamp()
+    after = (
+        params.after
+        or (datetime.datetime.now() - datetime.timedelta(days=7)).timestamp()
+    )
+
+    clauses = [
+        (ReviewSegment.start_time >= after) & (ReviewSegment.start_time < before)
+    ]
+
+    if camera_list is not None:
+        clauses.append((ReviewSegment.camera << camera_list))
+
+    if params.labels != "all":
+        # use matching so segments with multiple labels
+        # still match on a search where any label matches
+        label_clauses = []
+        filtered_labels = params.labels.split(",")
+
+        for label in filtered_labels:
+            label_clauses.append(
+                (ReviewSegment.data["objects"].cast("text") % f'*"{label}"*')
+                | (ReviewSegment.data["audio"].cast("text") % f'*"{label}"*')
+            )
+        clauses.append(reduce(operator.or_, label_clauses))
+
+    if params.zones != "all":
+        # use matching so segments with multiple zones
+        # still match on a search where any zone matches
+        zone_clauses = []
+        filtered_zones = params.zones.split(",")
+
+        for zone in filtered_zones:
+            zone_clauses.append(
+                (ReviewSegment.data["zones"].cast("text") % f'*"{zone}"*')
+            )
+        clauses.append(reduce(operator.or_, zone_clauses))
+
+    if params.severity:
+        clauses.append((ReviewSegment.severity == params.severity))
+
+    # Query each DST period separately so each segment is bucketed with the
+    # UTC offset that was in effect at its start time
+    dst_periods = get_dst_transitions(params.timezone, after, before)
+
+    for period_start, period_end, period_offset in dst_periods:
+        hours_offset = int(period_offset / 60 / 60)
+        minutes_offset = int(period_offset / 60 - hours_offset * 60)
+        period_hour_modifier = f"{hours_offset} hour"
+        period_minute_modifier = f"{minutes_offset} minute"
+
+        # Half-open period bounds so a segment on a DST boundary is only
+        # counted once
+        period_clauses = clauses.copy()
+        period_clauses.append(
+            (ReviewSegment.start_time >= period_start)
+            & (ReviewSegment.start_time < period_end)
+        )
+
+        hour_expression = fn.strftime(
+            "%H",
+            fn.datetime(
+                ReviewSegment.start_time,
+                "unixepoch",
+                period_hour_modifier,
+                period_minute_modifier,
+            ),
+        )
+
+        period_query = (
+            ReviewSegment.select(
+                hour_expression.alias("hour"),
+                ReviewSegment.severity,
+                fn.COUNT(ReviewSegment.id).alias("count"),
+            )
+            .where(reduce(operator.and_, period_clauses))
+            .group_by(hour_expression, ReviewSegment.severity)
+        )
+
+        for row in period_query.dicts().iterator():
+            severity_counts = distribution.get(row["hour"])
+
+            if severity_counts is None or row["severity"] not in severity_counts:
+                logger.warning(
+                    "Skipping unexpected review distribution bucket %s/%s",
+                    row["hour"],
+                    row["severity"],
+                )
+                continue
+
+            severity_counts[row["severity"]] += row["count"]
+
+    return distribution
+
+
+@router.get(
+    "/review/distribution",
+    response_model=ReviewDistributionResponse,
+    dependencies=[Depends(allow_any_authenticated())],
+)
+async def review_distribution(
+    params: ReviewDistributionQueryParams = Depends(),
+    allowed_cameras: List[str] = Depends(get_allowed_cameras_for_filter),
+):
+    """Get review counts by hour of day, scoped to the caller's cameras."""
+    if params.cameras != "all":
+        requested = set(params.cameras.split(","))
+        camera_list = list(requested.intersection(allowed_cameras))
+    else:
+        camera_list = list(allowed_cameras)
+
+    distribution = await asyncio.to_thread(get_hourly_distribution, params, camera_list)
+    return JSONResponse(content=distribution)
+
+
+@router.get(
+    "/review/distribution/all",
+    response_model=ReviewDistributionResponse,
+    dependencies=[Depends(require_role(["admin"]))],
+)
+async def review_distribution_all(
+    params: ReviewDistributionQueryParams = Depends(),
+):
+    """Get review counts by hour of day across all cameras (admin only)."""
+    camera_list = params.cameras.split(",") if params.cameras != "all" else None
+
+    distribution = await asyncio.to_thread(get_hourly_distribution, params, camera_list)
+    return JSONResponse(content=distribution)
 
 
 @router.post(

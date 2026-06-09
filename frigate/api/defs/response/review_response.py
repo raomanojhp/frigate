@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Dict
 
-from pydantic import BaseModel, Json
+from pydantic import BaseModel, Json, RootModel
 
 from frigate.review.types import SeverityEnum
 
@@ -35,6 +35,15 @@ class DayReview(BaseModel):
 class ReviewSummaryResponse(BaseModel):
     last24Hours: Last24HoursReview
     root: Dict[str, DayReview]
+
+
+class HourDistribution(BaseModel):
+    alert: int
+    detection: int
+
+
+class ReviewDistributionResponse(RootModel):
+    root: Dict[str, HourDistribution]
 
 
 class ReviewActivityMotionResponse(BaseModel):
