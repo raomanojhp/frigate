@@ -47,6 +47,7 @@ i18n
       "components/icons",
       "components/input",
       "components/player",
+      "views/adminActivity",
       "views/chat",
       "views/classificationModel",
       "views/configEditor",

@@ -1,0 +1,32 @@
+{
+  "documentTitle": "Activity - Frigate",
+  "title": "Review Activity",
+  "description": "Review activity by hour of day",
+  "scope": {
+    "mine": "My cameras",
+    "all": "All cameras"
+  },
+  "range": {
+    "label": "Time range",
+    "day": "Last 24 hours",
+    "week": "Last 7 days",
+    "month": "Last 30 days"
+  },
+  "timezone": {
+    "label": "Timezone"
+  },
+  "filter": {
+    "cameras": "Cameras",
+    "labels": "Labels",
+    "zones": "Zones",
+    "allCameras": "All cameras",
+    "allLabels": "All labels",
+    "allZones": "All zones"
+  },
+  "series": {
+    "alert": "Alerts",
+    "detection": "Detections"
+  },
+  "hourOfDay": "Hour of day",
+  "noData": "No review activity in the selected window"
+}
