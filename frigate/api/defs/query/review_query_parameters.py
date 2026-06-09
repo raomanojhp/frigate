@@ -24,6 +24,16 @@ class ReviewSummaryQueryParams(BaseModel):
     timezone: str = "utc"
 
 
+class ReviewDistributionQueryParams(BaseModel):
+    cameras: str = "all"
+    labels: str = "all"
+    zones: str = "all"
+    severity: Union[SeverityEnum, SkipJsonSchema[None]] = None
+    before: Union[float, SkipJsonSchema[None]] = None
+    after: Union[float, SkipJsonSchema[None]] = None
+    timezone: str = "utc"
+
+
 class ReviewActivityMotionQueryParams(BaseModel):
     cameras: str = "all"
     before: Union[float, SkipJsonSchema[None]] = None

@@ -22,6 +22,7 @@ from frigate.api.auth import (
 )
 from frigate.api.defs.query.review_query_parameters import (
     ReviewActivityMotionQueryParams,
+    ReviewDistributionQueryParams,
     ReviewQueryParams,
     ReviewSummaryQueryParams,
 )
@@ -29,6 +30,7 @@ from frigate.api.defs.request.review_body import ReviewModifyMultipleBody
 from frigate.api.defs.response.generic_response import GenericResponse
 from frigate.api.defs.response.review_response import (
     ReviewActivityMotionResponse,
+    ReviewDistributionResponse,
     ReviewSegmentResponse,
     ReviewSummaryResponse,
 )
@@ -473,6 +475,182 @@ async def review_summary(
                 data[day_key] = e
 
     return JSONResponse(content=data)
+
+
+def _review_distribution(
+    camera_list: List[str],
+    params: ReviewDistributionQueryParams,
+) -> dict[str, dict[str, int]]:
+    """Bucket review segments by hour of day for the given cameras.
+
+    Returns a flat dict keyed by the two-digit local hour ("00".."23"), each
+    value carrying integer alert and detection counts. Every hour is present
+    even when its count is zero so the caller never has to backfill gaps. The
+    hour is computed in params.timezone, accounting for DST transitions across
+    the window the way the summary endpoint does.
+    """
+    labels = params.labels
+    zones = params.zones
+    severity = params.severity
+    before = params.before or datetime.datetime.now().timestamp()
+    after = (
+        params.after
+        or (datetime.datetime.now() - datetime.timedelta(days=7)).timestamp()
+    )
+
+    # Zero-filled buckets. A SQL GROUP BY only emits hours that had data, so we
+    # seed all 24 here and merge query results on top.
+    buckets: dict[str, dict[str, int]] = {
+        f"{hour:02d}": {"alert": 0, "detection": 0} for hour in range(24)
+    }
+
+    # after is inclusive, before is exclusive so a segment is not double-counted
+    # at the edge of adjacent windows
+    clauses = [
+        (ReviewSegment.start_time >= after) & (ReviewSegment.start_time < before)
+    ]
+
+    # An empty camera list means there is nothing the caller can see; return the
+    # all-zero histogram rather than an unscoped result
+    if not camera_list:
+        return buckets
+
+    clauses.append((ReviewSegment.camera << camera_list))
+
+    if labels != "all":
+        # use matching so segments with multiple labels
+        # still match on a search where any label matches
+        label_clauses = []
+        filtered_labels = labels.split(",")
+
+        for label in filtered_labels:
+            label_clauses.append(
+                (ReviewSegment.data["objects"].cast("text") % f'*"{label}"*')
+                | (ReviewSegment.data["audio"].cast("text") % f'*"{label}"*')
+            )
+        clauses.append(reduce(operator.or_, label_clauses))
+
+    if zones != "all":
+        # use matching so segments with multiple zones
+        # still match on a search where any zone matches
+        zone_clauses = []
+        filtered_zones = zones.split(",")
+
+        for zone in filtered_zones:
+            zone_clauses.append(
+                (ReviewSegment.data["zones"].cast("text") % f'*"{zone}"*')
+            )
+        clauses.append(reduce(operator.or_, zone_clauses))
+
+    if severity:
+        clauses.append((ReviewSegment.severity == severity))
+
+    # Bucket in SQL per DST period so the local hour stays correct when the
+    # window straddles a daylight-saving transition
+    dst_periods = get_dst_transitions(params.timezone, after, before)
+
+    for period_start, period_end, period_offset in dst_periods:
+        hours_offset = int(period_offset / 60 / 60)
+        minutes_offset = int(period_offset / 60 - hours_offset * 60)
+        period_hour_modifier = f"{hours_offset} hour"
+        period_minute_modifier = f"{minutes_offset} minute"
+
+        period_clauses = clauses.copy()
+        period_clauses.append(
+            (ReviewSegment.start_time >= period_start)
+            & (ReviewSegment.start_time < period_end)
+        )
+
+        period_query = (
+            ReviewSegment.select(
+                fn.strftime(
+                    "%H",
+                    fn.datetime(
+                        ReviewSegment.start_time,
+                        "unixepoch",
+                        period_hour_modifier,
+                        period_minute_modifier,
+                    ),
+                ).alias("hour"),
+                fn.SUM(
+                    Case(
+                        None,
+                        [((ReviewSegment.severity == SeverityEnum.alert), 1)],
+                        0,
+                    )
+                ).alias("alert"),
+                fn.SUM(
+                    Case(
+                        None,
+                        [((ReviewSegment.severity == SeverityEnum.detection), 1)],
+                        0,
+                    )
+                ).alias("detection"),
+            )
+            .where(reduce(operator.and_, period_clauses))
+            .group_by(
+                fn.strftime(
+                    "%H",
+                    fn.datetime(
+                        ReviewSegment.start_time,
+                        "unixepoch",
+                        period_hour_modifier,
+                        period_minute_modifier,
+                    ),
+                )
+            )
+        )
+
+        for row in period_query.dicts().iterator():
+            hour = row["hour"]
+            if hour not in buckets:
+                continue
+            buckets[hour]["alert"] += row["alert"] or 0
+            buckets[hour]["detection"] += row["detection"] or 0
+
+    return buckets
+
+
+@router.get(
+    "/review/distribution",
+    response_model=ReviewDistributionResponse,
+    dependencies=[Depends(allow_any_authenticated())],
+)
+async def review_distribution(
+    params: ReviewDistributionQueryParams = Depends(),
+    current_user: dict = Depends(get_current_user),
+    allowed_cameras: List[str] = Depends(get_allowed_cameras_for_filter),
+):
+    """Hour-of-day distribution scoped to the caller's allowed cameras."""
+    if isinstance(current_user, JSONResponse):
+        return current_user
+
+    cameras = params.cameras
+
+    if cameras != "all":
+        requested = set(cameras.split(","))
+        camera_list = list(requested.intersection(allowed_cameras))
+    else:
+        camera_list = list(allowed_cameras)
+
+    buckets = _review_distribution(camera_list, params)
+    return JSONResponse(content=buckets)
+
+
+@router.get(
+    "/review/distribution/all",
+    response_model=ReviewDistributionResponse,
+    dependencies=[Depends(require_role(["admin"]))],
+)
+async def review_distribution_all(
+    request: Request,
+    params: ReviewDistributionQueryParams = Depends(),
+):
+    """Hour-of-day distribution across every camera (admin only)."""
+    all_cameras = list(request.app.frigate_config.cameras.keys())
+
+    buckets = _review_distribution(all_cameras, params)
+    return JSONResponse(content=buckets)
 
 
 @router.post(

@@ -41,3 +41,12 @@ class ReviewActivityMotionResponse(BaseModel):
     start_time: int
     motion: float
     camera: str
+
+
+class HourDistribution(BaseModel):
+    alert: int
+    detection: int
+
+
+class ReviewDistributionResponse(BaseModel):
+    root: Dict[str, HourDistribution]
